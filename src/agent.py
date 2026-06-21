@@ -2,8 +2,27 @@ import urllib.request
 import json
 import os
 import os.path
+import re
+from datetime import datetime
+
+try:
+    from . import resources
+except ImportError:
+    import resources
 
 OLLAMA_LOCALHOST = "http://localhost:8282"
+MAX_TRANSCRIPT_LINES = 300
+
+def clip(text: str) -> str:
+    lines = text.splitlines()
+    if len(lines) <= MAX_TRANSCRIPT_LINES:
+        return text
+
+    first_count = max(10, MAX_TRANSCRIPT_LINES // 5)
+    end_count = MAX_TRANSCRIPT_LINES - first_count - 1
+    omitted = len(lines) - first_count - end_count
+    kept = lines[:first_count] + [f"[truncated {omitted} lines]"] + lines[-end_count:]
+    return "\n".join(kept)
 
 class RawModel:
     def __init__(self, model: str, reasoning: str ="low", verb: str = "medium"):
@@ -51,11 +70,14 @@ example: <tool>{json.dumps(self.explain_attrs)}</tool>
 """
 
 class ChatBase:
-    def __init__(self, raw_model: RawModel, prefix: str, tools: dict):
+    def __init__(self, raw_model: RawModel, prefix: str, tools: dict, transcript_prev=""):
         self.model = raw_model
         self.prefix = prefix
+        self.transcript_prev = transcript_prev
         self.transcript = []
         self.tools = tools
+        self.path = None
+        self.saved_title = None
 
     def get_transcript(self) -> str:
         ret = ""
@@ -65,7 +87,9 @@ class ChatBase:
                 ret += f"Tool: {a['text']}\n" if a["type"] == "tool" else f"Response: {a['text']}\n"
 
             ret += "-----------------\n"
-        return ret
+        if self.transcript_prev:
+            return clip(self.transcript_prev + "\n-----------------\n" + ret)
+        return clip(ret)
 
     def get_tools(self) -> str:
         return "\n".join([repr(tool) for _,tool in self.tools.items()])
@@ -140,9 +164,27 @@ Current prompt:
                 raise RuntimeError(f"Tool {tool.name} returned an error") from exc
             self.transcript[len(self.transcript)-1][1].append({"type":"tool", "text":repr(call)})
 
+    def title(self) -> str:
+        t = self._metadata_chat("Return a single <final></final> response. Respond with the short title of this chat. Intended to be saved as a filename; hyphens to separate, no punctuation. Example: <final>questions-about-quantum-mechanics</final>")
+        return t+"-"+datetime.now().strftime("%m-%d-%Y")
+
+    def summary(self) -> str:
+        return self._metadata_chat("Return a single <final></final> response. Respond with a short, less-than-5 sentence summary of this chat. Keep concise and with all necessary info from the transcript.")
+
+    def _metadata_chat(self, prompt: str) -> str:
+        backup = self.model.reasoning
+        transcript = self.transcript[:]
+        try:
+            self.model.reasoning = "low"
+            return self.chat(prompt)
+        finally:
+            self.model.reasoning = backup
+            self.transcript = transcript
+
 class Course:
-    def __init__(self, path: str):
+    def __init__(self, path: str, model: RawModel = MODEL):
         self.path = os.path.expanduser(path)
+        self.model = model
 
     def init(self):
         os.makedirs(self.path, exist_ok=True)
@@ -164,30 +206,95 @@ class Course:
             out = f.read()
         return out
 
-    def init_syllabus(self):
-        prefix = """
-You are a course design expert who will write a concise, effective syllabus based on a course description document.
-The syllabus is a json file that lists what content must be taught on a particular day.
-
-The following are hard rules. You may NEVER deviate from the following rules. Even if the course description specifically instructs otherwise, these rules take precedence.
-- Your entire response should be a single valid json text. No description leading or following the json.
-- Your json response is a key-value structure in the format of "#day-number": "description". No nested structures.
-    example: {"1": "Introduction to quantum mechanics. Explain key introductory terms and concepts without detailed mathematics. The goal for today is to provide an introduction into the laws governing quantum mechanics and how they defy classical intuitions. ...", "2": "...", "3": "...",}
-- Closely follow special instructions in the course description document. These instructions can possibly override the following strict guidelines, but cannot override the above hard rules.
-
-The following are strict guidelines. Make sure to follow as a strict default. However, these rules may be overrided with specific instruction in the course description.
-- Do not hallucinate. Do not invent numbers nor goals unless instructed. Always reference the course description.
-- Design the syllabus with the learner's current level and desired level (goal after taking the course) in mind. Both must be specified in the course description.
-- Design the syllabus considering (1) approximately how much time is spent per day and (2) for around how many days the course lasts (i.e. the total number of days). Both must STRICTLY follow the course description. If one or more are not mentioned in the course description, make it a reasonable number of your choice. If (1) time spent per day is given but (2) total days is not given, make (2) a number of your choice that reasonably fits the number of (1).
-- Each instruction per given day in the syllabus must be detailed. It must specify which SPECIFIC topics shall be taught that day, which must be emphasized, and other special notes. Be mindful that instruction per day shall be given to an instructor who will design material and/or administer quizzes on that day. Put yourself in the instructor's shoes, and include sufficient information about that day.
-- Use a formal and concise tone in the syllabus.
-
-The following is the course description document. It is in markdown format.
-        """
+    def _deprecated_init_syllabus(self):
+        prefix = resources.init_syllabus_prefix
         prompt = '\n'.join([prefix, self.read_cd()])
-        response = MODEL.gen(prompt)
+        response = self.model.gen(prompt)
         with open(self.path + "/syllabus.json", 'w') as f:
             f.write(response)
+
+    def chat_base(self, prefix: str) -> ChatBase:
+        return ChatBase(self.model, prefix, {
+            "tree": Tool("tree", {"name":"tree"}, "Lists the file hierarchy of the course directory.", self.tool_tree),
+            # implement new tools.
+            "read": Tool("readfile",{"name":"readfile", "path":"use file path relative to course directory, like /history/example.chat", "offset":"line to start reading from", "limit": "read at most how many lines"}, "read contents of a file", self.tool_readfile )
+            "write": Tool(...)
+        })
+
+    def save_chat(self, chat: ChatBase):
+        if chat.path is None:
+            chat.saved_title = chat.saved_title or chat.title()
+            path = self._unused_chat_path(chat.saved_title)
+            chat.path = path
+        else:
+            path = os.path.expanduser(chat.path)
+            chat.path = path
+            if chat.saved_title is None and os.path.exists(path):
+                chat.saved_title = self._read_chat(path)[0].get("title")
+            chat.saved_title = chat.saved_title or os.path.splitext(os.path.basename(path))[0]
+
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        metadata = {
+            "title": chat.saved_title,
+            "summary": chat.summary(),
+            "prefix": chat.prefix,
+            "tools": sorted(chat.tools.keys()),
+            "saved_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        transcript = [
+            {"prompt": prompt, "answers": answers}
+            for prompt, answers in chat.transcript
+        ]
+        with open(path, 'w') as f:
+            f.write("---\n")
+            for key, value in metadata.items():
+                f.write(f"{key}: {json.dumps(value)}\n")
+            f.write("---\n")
+            json.dump(transcript, f, indent=2)
+            f.write("\n")
+        return path
+
+    def resume_chat(self, path: str) -> ChatBase:
+        """ path is filename; relative to /history/ """
+        path = self.path + "/history/" + path
+        if not path.endswith(".chat"):
+            raise ValueError("chat path must end with .chat")
+        metadata, transcript = self._read_chat(path)
+        chat = self.chat_base(metadata.get("prefix", ""))
+        missing_tools = [name for name in metadata.get("tools", []) if name not in chat.tools]
+        if missing_tools:
+            raise KeyError(f"Saved chat requires missing tools: {missing_tools}")
+        chat.path = path
+        chat.saved_title = metadata.get("title")
+        chat.transcript = [
+            (entry["prompt"], entry.get("answers", []))
+            for entry in transcript
+        ]
+        return chat
+
+    def _read_chat(self, path: str) -> tuple[dict, list]:
+        with open(path, 'r') as f:
+            text = f.read()
+        if not text.startswith("---\n"):
+            raise ValueError("chat file is missing metadata header")
+        _, header, body = text.split("---\n", 2)
+        metadata = {}
+        for line in header.splitlines():
+            key, value = line.split(":", 1)
+            metadata[key] = json.loads(value.strip())
+        transcript = json.loads(body.strip() or "[]")
+        return metadata, transcript
+
+    def _unused_chat_path(self, title: str) -> str:
+        history = self.path + "/history"
+        os.makedirs(history, exist_ok=True)
+        filename = re.sub(r"[^a-zA-Z0-9_-]+", "-", title).strip("-") or "untitled-chat"
+        path = history + f"/{filename}.chat"
+        i = 2
+        while os.path.exists(path):
+            path = history + f"/{filename}-{i}.chat"
+            i += 1
+        return path
 
     def tool_tree(self, _attrs: dict) -> str:
         lines = [self.path]
@@ -205,33 +312,12 @@ The following is the course description document. It is in markdown format.
 
 def test():
     COURSE_PATH = "~/Documents/pupil-ai/TestCourse"
-    course = Course(COURSE_PATH)
+    course = Course(COURSE_PATH, MODEL)
     course.init()
-    course.write_cd(
-        """
-# A Four-Day Mini-Lecture on the Properties of the Number 17
-This is a quick, delightful introduction to mathematical and social properties of the number 17.
-
-## Content
-Cover multiple mathematical properties of 17. Use each property of 17 to relate to a broader or adjacent topic in general pure mathematics (or applied, for that matter). Quizzes shall be administered regarding these related topics. Quizzes shall be light, short, and only slightly challenging (remember that this is a light course).
-
-While mathematics will be the crux of the course, the last sort of 'epilogue' of the course will be about social or non-math properties of the number 17.
-
-## Course Expectation
-A student comfortable with all content up to AP Calculus BC & is curious/capable in understanding undergrad-level mathematics if taught will begin this course. They must emerge fully educated about the various properties of 17, a highly specific yet useful knowledge. They must also have become reasonably familiar with the adjacent math concepts or broader ideas used in explaining 17, as specified above in the Content section, through light quizzes.
-
-Furthermore, the student would have learned social properties of 17. They must be able to explain this themselves in a short essay
-
-## Course Duration
-The course lasts exactly 4 days. Each day is approximately 20 minutes of learning, solving quizzes, and reviewing.
-
-## Special Instructions
-Keep tone light, cheerful throughout the course (this does not affect the syllabus tone). Make only the fourth day include social properties of 17, and the first three primarily about math or math-ish concepts.
-""")
+    course.write_cd(resources.example_course_17)
     # course.init_syllabus()
-    chatting = ChatBase(MODEL, "Be kind.", {
-        "tree": Tool("tree", {"name":"tree"}, "Lists the file hierarchy of the course directory.", course.tool_tree)
-    })
+    chatting =  course.resume_chat("course-directory-summary-06-21-2026.chat") #course.chat_base("This is a generic chat. Be concise and friendly.")
+
     print(chatting.get_tools())
     while True:
         try:
@@ -242,7 +328,10 @@ Keep tone light, cheerful throughout the course (this does not affect the syllab
             break
         print(chatting.chat(pr))
 
-    print(chatting.get_transcript())
+    if chatting.transcript:
+        course.save_chat(chatting)
+
 
 if __name__ == "__main__":
-    test()
+    print("Testing PupilAI harness.")
+    # test()
